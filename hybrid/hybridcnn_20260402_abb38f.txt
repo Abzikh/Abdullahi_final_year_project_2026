@@ -1,0 +1,316 @@
+ALGORITHM HybridCNNTransformerMalwareDetection
+INPUT: 
+  - Feature vector X with shape (batch_size, input_dim=2381)
+  - Labels y (0 = Benign, 1 = Malware)
+  
+OUTPUT:
+  - Predicted class probabilities
+  - Trained model with optimal weights
+
+// ============================================
+// PHASE 1: DATA PREPROCESSING
+// ============================================
+
+FUNCTION preprocess_data(X, y):
+    // Remove samples with missing values
+    valid_samples = WHERE no NaN values in X
+    X = X[valid_samples]
+    y = y[valid_samples]
+    
+    // Normalize features (StandardScaler)
+    scaler = StandardScaler()
+    X_normalized = scaler.fit_transform(X)
+    
+    // Convert to PyTorch tensors
+    X_tensor = FloatTensor(X_normalized)
+    y_tensor = LongTensor(y)
+    
+    RETURN (X_tensor, y_tensor)
+
+// ============================================
+// PHASE 2: MODEL ARCHITECTURE DEFINITION
+// ============================================
+
+CLASS HybridCNNTransformer:
+    
+    // ---------- CNN Component (Local Feature Extraction) ----------
+    conv1 = Conv1D(
+        in_channels=1, 
+        out_channels=32, 
+        kernel_size=3, 
+        padding=1
+    )
+    bn1 = BatchNorm1d(32)
+    
+    conv2 = Conv1D(
+        in_channels=32, 
+        out_channels=64, 
+        kernel_size=3, 
+        padding=1
+    )
+    bn2 = BatchNorm1d(64)
+    
+    conv3 = Conv1D(
+        in_channels=64, 
+        out_channels=128, 
+        kernel_size=3, 
+        padding=1
+    )
+    bn3 = BatchNorm1d(128)
+    
+    adaptive_pool = AdaptiveAvgPool1d(output_size=100)
+    
+    // ---------- Bridge Layer (CNN to Transformer) ----------
+    cnn_to_transformer = Linear(
+        in_features=128 * 100,  // 12,800
+        out_features=256        // d_model
+    )
+    
+    // ---------- Transformer Component (Global Relationship Learning) ----------
+    transformer_encoder = TransformerEncoder(
+        num_layers=3,
+        d_model=256,
+        nhead=8,               // 8 attention heads
+        dim_feedforward=1024,  // 4 * d_model
+        dropout=0.1,
+        activation='relu'
+    )
+    
+    // ---------- Classification Head ----------
+    classifier = Sequential(
+        Linear(256, 128),
+        BatchNorm1d(128),
+        ReLU(),
+        Dropout(0.1),
+        
+        Linear(128, 64),
+        ReLU(),
+        Dropout(0.1),
+        
+        Linear(64, 2)          // Binary classification output
+    )
+    
+    // ---------- Forward Pass ----------
+    FUNCTION forward(x):
+        // Input: x shape = (batch, 2381)
+        
+        // STEP 1: Add channel dimension for CNN
+        x = unsqueeze(x, dim=1)  // Shape: (batch, 1, 2381)
+        
+        // STEP 2: Apply CNN layers
+        x = conv1(x)
+        x = bn1(x)
+        x = ReLU(x)
+        
+        x = conv2(x)
+        x = bn2(x)
+        x = ReLU(x)
+        
+        x = conv3(x)
+        x = bn3(x)
+        x = ReLU(x)              // Shape: (batch, 128, 2381)
+        
+        // STEP 3: Adaptive pooling
+        x = adaptive_pool(x)     // Shape: (batch, 128, 100)
+        
+        // STEP 4: Flatten and project to transformer dimension
+        x = flatten(x)           // Shape: (batch, 12800)
+        x = cnn_to_transformer(x) // Shape: (batch, 256)
+        
+        // STEP 5: Add sequence dimension for transformer
+        x = unsqueeze(x, dim=1)  // Shape: (batch, 1, 256)
+        
+        // STEP 6: Apply transformer encoder
+        x = transformer_encoder(x) // Shape: (batch, 1, 256)
+        
+        // STEP 7: Remove sequence dimension
+        x = squeeze(x, dim=1)    // Shape: (batch, 256)
+        
+        // STEP 8: Classify
+        output = classifier(x)   // Shape: (batch, 2)
+        
+        RETURN output
+
+// ============================================
+// PHASE 3: TRAINING WITH CROSS-VALIDATION
+// ============================================
+
+FUNCTION train_with_cross_validation(X, y, k_folds=10):
+    
+    // Setup K-Fold cross-validation
+    kfold = KFold(n_splits=k_folds, shuffle=True, random_state=42)
+    
+    all_fold_metrics = []
+    
+    FOR each fold (train_idx, val_idx) IN kfold.split(X):
+        
+        // Split data
+        X_train = X[train_idx]
+        X_val = X[val_idx]
+        y_train = y[train_idx]
+        y_val = y[val_idx]
+        
+        // Normalize features
+        scaler = StandardScaler()
+        X_train_norm = scaler.fit_transform(X_train)
+        X_val_norm = scaler.transform(X_val)
+        
+        // Create data loaders
+        train_loader = DataLoader(X_train_norm, y_train, batch_size=64)
+        val_loader = DataLoader(X_val_norm, y_val, batch_size=64)
+        
+        // Initialize model
+        model = HybridCNNTransformer(input_dim=2381)
+        
+        // Setup optimizer and loss
+        criterion = CrossEntropyLoss()
+        optimizer = AdamW(model.parameters(), lr=0.001, weight_decay=1e-5)
+        scheduler = ReduceLROnPlateau(optimizer, mode='min', factor=0.5, patience=5)
+        
+        // Training loop
+        best_val_loss = INFINITY
+        patience_counter = 0
+        
+        FOR epoch IN range(50):
+            
+            // ----- Training Phase -----
+            model.train()
+            train_loss = 0
+            
+            FOR batch_X, batch_y IN train_loader:
+                optimizer.zero_grad()
+                outputs = model(batch_X)
+                loss = criterion(outputs, batch_y)
+                loss.backward()
+                clip_grad_norm(model.parameters(), max_norm=1.0)
+                optimizer.step()
+                train_loss += loss.item()
+            
+            // ----- Validation Phase -----
+            model.eval()
+            val_loss = 0
+            correct_predictions = 0
+            
+            FOR batch_X, batch_y IN val_loader:
+                outputs = model(batch_X)
+                loss = criterion(outputs, batch_y)
+                val_loss += loss.item()
+                
+                predictions = argmax(outputs, dim=1)
+                correct_predictions += sum(predictions == batch_y)
+            
+            avg_train_loss = train_loss / len(train_loader)
+            avg_val_loss = val_loss / len(val_loader)
+            accuracy = correct_predictions / len(val_dataset)
+            
+            // Learning rate scheduling
+            scheduler.step(avg_val_loss)
+            
+            // Early stopping check
+            IF avg_val_loss < best_val_loss:
+                best_val_loss = avg_val_loss
+                patience_counter = 0
+                save_best_model(model.state_dict())
+            ELSE:
+                patience_counter += 1
+                IF patience_counter >= patience (10):
+                    BREAK   // Early stopping
+        
+        // Evaluate fold
+        metrics = evaluate_model(model, val_loader)
+        all_fold_metrics.append(metrics)
+    
+    // Aggregate results across folds
+    aggregated_metrics = {
+        'accuracy': {
+            'mean': mean([m.accuracy for m in all_fold_metrics]),
+            'std': std([m.accuracy for m in all_fold_metrics])
+        },
+        'f1_macro': {
+            'mean': mean([m.f1_macro for m in all_fold_metrics]),
+            'std': std([m.f1_macro for m in all_fold_metrics])
+        },
+        'precision_macro': {
+            'mean': mean([m.precision_macro for m in all_fold_metrics]),
+            'std': std([m.precision_macro for m in all_fold_metrics])
+        },
+        'recall_macro': {
+            'mean': mean([m.recall_macro for m in all_fold_metrics]),
+            'std': std([m.recall_macro for m in all_fold_metrics])
+        }
+    }
+    
+    RETURN aggregated_metrics
+
+// ============================================
+// PHASE 4: MODEL EVALUATION
+// ============================================
+
+FUNCTION evaluate_model(model, test_loader):
+    
+    model.eval()
+    all_predictions = []
+    all_labels = []
+    all_probabilities = []
+    
+    FOR batch_X, batch_y IN test_loader:
+        outputs = model(batch_X)
+        probabilities = softmax(outputs, dim=1)
+        predictions = argmax(outputs, dim=1)
+        
+        all_predictions.extend(predictions)
+        all_labels.extend(batch_y)
+        all_probabilities.extend(probabilities)
+    
+    // Calculate metrics
+    accuracy = accuracy_score(all_labels, all_predictions)
+    precision = precision_score(all_labels, all_predictions, average='macro')
+    recall = recall_score(all_labels, all_predictions, average='macro')
+    f1 = f1_score(all_labels, all_predictions, average='macro')
+    roc_auc = roc_auc_score(all_labels, all_probabilities[:, 1])
+    
+    RETURN {
+        'accuracy': accuracy,
+        'precision_macro': precision,
+        'recall_macro': recall,
+        'f1_macro': f1,
+        'roc_auc': roc_auc
+    }
+
+// ============================================
+// PHASE 5: MAIN EXECUTION
+// ============================================
+
+FUNCTION main():
+    
+    // Load EMBER dataset
+    X, y = load_ember_data()  // 1000 samples, 2381 features
+    
+    // Train with 10-fold cross-validation
+    results = train_with_cross_validation(
+        X=X, 
+        y=y, 
+        model_class=HybridCNNTransformer,
+        k_folds=10,
+        batch_size=64,
+        epochs=50
+    )
+    
+    // Display results
+    PRINT("Hybrid CNN-Transformer Results:")
+    PRINT(f"Accuracy: {results.accuracy.mean} ± {results.accuracy.std}")
+    PRINT(f"F1-Macro: {results.f1_macro.mean} ± {results.f1_macro.std}")
+    PRINT(f"Precision-Macro: {results.precision_macro.mean} ± {results.precision_macro.std}")
+    PRINT(f"Recall-Macro: {results.recall_macro.mean} ± {results.recall_macro.std}")
+    PRINT(f"ROC-AUC: {results.roc_auc.mean} ± {results.roc_auc.std}")
+    
+    RETURN results
+
+// ============================================
+// EXPECTED OUTPUT (from actual run):
+// ============================================
+// Accuracy: 0.7800 ± 0.0445
+// F1-Macro: 0.7770 ± 0.0437
+// Precision-Macro: 0.7879 ± 0.0428
+// Recall-Macro: 0.7799 ± 0.0359
+// ROC-AUC: 0.8568 ± 0.0357
